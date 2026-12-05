@@ -58,7 +58,8 @@ object GeckoBridge {
             runtime?.let { return it }
             val blockingSettings = ContentBlocking.Settings.Builder()
                 .antiTracking(ContentBlocking.AntiTracking.DEFAULT)
-                .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
+                .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.DEFAULT)
+                .cookieBehavior(ContentBlocking.CookieBehavior.ACCEPT_NON_TRACKERS)
                 .build()
             val settings = GeckoRuntimeSettings.Builder()
                 .javaScriptEnabled(true)
@@ -138,12 +139,6 @@ object GeckoBridge {
 
         @Volatile
         private var isDestroyed = false
-
-        @Volatile
-        private var delegateReady = false
-
-        @Volatile
-        private var pendingLoadUrl: String? = null
 
         @Volatile
         private var webrtcActive = false
@@ -306,21 +301,18 @@ object GeckoBridge {
             isPrimarySession: Boolean
         ) {
             val delegate = createMessageDelegate()
-            val finishPrimaryReady = {
-                if (isPrimarySession) {
-                    delegateReady = true
-                    val queued = pendingLoadUrl
-                    pendingLoadUrl = null
-                    if (queued != null && !isDestroyed) {
-                        targetSession.loadUri(queued)
+            val attach = { ext: WebExtension ->
+                if (!isDestroyed) {
+                    targetSession.webExtensionController.setMessageDelegate(ext, delegate, NATIVE_APP_ID)
+                    if (isPrimarySession) {
+                        pushConfigToActivePorts()
                     }
                 }
             }
 
             val existing = bridgeExtension
             if (existing != null) {
-                targetSession.webExtensionController.setMessageDelegate(existing, delegate, NATIVE_APP_ID)
-                finishPrimaryReady()
+                attach(existing)
                 return
             }
 
@@ -332,15 +324,10 @@ object GeckoBridge {
                 { ext ->
                     if (ext != null) {
                         bridgeExtension = ext
-                        if (!isDestroyed) {
-                            targetSession.webExtensionController.setMessageDelegate(ext, delegate, NATIVE_APP_ID)
-                        }
+                        attach(ext)
                     }
-                    finishPrimaryReady()
                 },
-                { _ ->
-                    finishPrimaryReady()
-                }
+                { _ -> }
             )
         }
 
@@ -667,11 +654,7 @@ object GeckoBridge {
         }
 
         override fun loadUrl(url: String) {
-            if (delegateReady) {
-                session.loadUri(url)
-            } else {
-                pendingLoadUrl = url
-            }
+            session.loadUri(url)
         }
 
         override fun reload() {

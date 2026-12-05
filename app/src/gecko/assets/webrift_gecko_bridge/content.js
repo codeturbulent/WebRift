@@ -11,9 +11,18 @@
     let lastCustomJs = "";
     let observerAttached = false;
     let scrollPatched = false;
+    let configApplied = false;
 
     function exportToPage(fn) {
         return typeof exportFunction === "function" ? exportFunction(fn, pageWin) : fn;
+    }
+
+    function sendNativeSafe(payload) {
+        try {
+            return browser.runtime.sendNativeMessage("webrift", payload);
+        } catch (e) {
+            return Promise.reject(e);
+        }
     }
 
     function applyVisibilityShim() {
@@ -28,18 +37,35 @@
 
             const getHidden = exportToPage(function () {
                 if (keepVisible) return false;
-                return origHidden && origHidden.get ? !!origHidden.get.call(document) : false;
+                try {
+                    return origHidden && origHidden.get ? !!origHidden.get.call(document) : false;
+                } catch (e) {
+                    return false;
+                }
             });
             const getVisibilityState = exportToPage(function () {
                 if (keepVisible) return "visible";
-                return origVis && origVis.get ? String(origVis.get.call(document)) : "visible";
+                try {
+                    return origVis && origVis.get ? String(origVis.get.call(document)) : "visible";
+                } catch (e) {
+                    return "visible";
+                }
             });
             const getWebkitHidden = exportToPage(function () {
                 if (keepVisible) return false;
-                return origWebkitHidden && origWebkitHidden.get ? !!origWebkitHidden.get.call(document) : false;
+                try {
+                    return origWebkitHidden && origWebkitHidden.get ? !!origWebkitHidden.get.call(document) : false;
+                } catch (e) {
+                    return false;
+                }
             });
             const patchedHasFocus = exportToPage(function () {
-                return keepVisible ? true : !!origHasFocus();
+                if (keepVisible) return true;
+                try {
+                    return !!origHasFocus();
+                } catch (e) {
+                    return true;
+                }
             });
 
             Object.defineProperty(pageDoc, "hidden", {
@@ -71,33 +97,52 @@
         if (window.__webriftNotifyPatched) return;
         window.__webriftNotifyPatched = true;
         try {
-            const LiteNotification = function (title, options) {
-                const body = (options && options.body) ? String(options.body) : "";
-                try {
-                    browser.runtime.sendNativeMessage("webrift", {
-                        type: "notify",
-                        title: String(title || ""),
-                        body: body
-                    });
-                } catch (err) {}
-                this.title = String(title || "");
-                this.body = body;
-                this.close = exportToPage(function () {});
+            if (typeof pageWin.Proxy !== "function" || typeof cloneInto !== "function") {
+                return;
+            }
+            const baseNotify = typeof pageWin.Notification === "function"
+                ? pageWin.Notification
+                : pageWin.Object;
+
+            const makeNotificationInstance = function (args) {
+                const title = args && args.length > 0 ? String(args[0] || "") : "";
+                const opts = args && args.length > 1 ? args[1] : null;
+                const body = (opts && opts.body) ? String(opts.body) : "";
+                sendNativeSafe({
+                    type: "notify",
+                    title: title,
+                    body: body
+                }).catch(() => {});
+
+                const inst = new pageWin.Object();
+                inst.title = title;
+                inst.body = body;
+                inst.close = exportToPage(function () {});
+                return inst;
             };
-            const exportedCtor = exportToPage(LiteNotification);
-            Object.defineProperty(exportedCtor, "permission", {
-                configurable: true,
-                get: exportToPage(function () {
-                    return "granted";
-                })
-            });
-            exportedCtor.requestPermission = exportToPage(function (cb) {
+
+            const requestPermFn = exportToPage(function (cb) {
                 if (typeof cb === "function") {
                     try { cb("granted"); } catch (e) {}
                 }
                 return pageWin.Promise ? pageWin.Promise.resolve("granted") : Promise.resolve("granted");
             });
-            pageWin.Notification = exportedCtor;
+
+            const notifyHandler = cloneInto({
+                construct: function (target, args) {
+                    return makeNotificationInstance(args);
+                },
+                apply: function (target, thisArg, args) {
+                    return makeNotificationInstance(args);
+                },
+                get: function (target, prop, receiver) {
+                    if (prop === "permission") return "granted";
+                    if (prop === "requestPermission") return requestPermFn;
+                    return pageWin.Reflect.get(target, prop, receiver);
+                }
+            }, pageWin, { cloneFunctions: true });
+
+            pageWin.Notification = new pageWin.Proxy(baseNotify, notifyHandler);
         } catch (e) {}
     }
 
@@ -110,69 +155,77 @@
             const syncCall = function () {
                 const hasMic = activeMicTracks.size > 0;
                 const hasPeer = activePeers.size > 0;
-                try {
-                    browser.runtime.sendNativeMessage("webrift", {
-                        type: "callState",
-                        active: hasMic || hasPeer,
-                        hasMic: hasMic
-                    });
-                } catch (e) {}
+                sendNativeSafe({
+                    type: "callState",
+                    active: hasMic || hasPeer,
+                    hasMic: hasMic
+                }).catch(() => {});
             };
 
             if (pageWin.navigator && pageWin.navigator.mediaDevices && pageWin.navigator.mediaDevices.getUserMedia) {
                 const mediaDevices = pageWin.navigator.mediaDevices;
                 const origGum = mediaDevices.getUserMedia.bind(mediaDevices);
                 mediaDevices.getUserMedia = exportToPage(function (constraints) {
-                    return origGum(constraints).then(function (stream) {
-                        try {
-                            const tracks = stream && stream.getAudioTracks ? stream.getAudioTracks() : [];
-                            for (let i = 0; i < tracks.length; i++) {
-                                const t = tracks[i];
-                                if (t && t.readyState === "live") {
-                                    activeMicTracks.add(t);
-                                    t.addEventListener("ended", exportToPage(function () {
-                                        activeMicTracks.delete(t);
-                                        syncCall();
-                                    }));
-                                }
-                            }
-                            syncCall();
-                        } catch (e) {}
-                        return stream;
-                    });
+                    const p = origGum(constraints);
+                    return new pageWin.Promise(exportToPage(function (resolve, reject) {
+                        p.then(
+                            exportToPage(function (stream) {
+                                try {
+                                    const tracks = stream && stream.getAudioTracks ? stream.getAudioTracks() : [];
+                                    for (let i = 0; i < tracks.length; i++) {
+                                        const t = tracks[i];
+                                        if (t && t.readyState === "live") {
+                                            activeMicTracks.add(t);
+                                            t.addEventListener("ended", exportToPage(function () {
+                                                activeMicTracks.delete(t);
+                                                syncCall();
+                                            }));
+                                        }
+                                    }
+                                    syncCall();
+                                } catch (e) {}
+                                resolve(stream);
+                            }),
+                            exportToPage(function (err) {
+                                reject(err);
+                            })
+                        );
+                    }));
                 });
             }
 
-            if (pageWin.RTCPeerConnection) {
+            if (pageWin.RTCPeerConnection &&
+                typeof pageWin.Proxy === "function" &&
+                typeof cloneInto === "function"
+            ) {
                 const OrigRtc = pageWin.RTCPeerConnection;
-                const WrappedRtc = function () {
-                    const args = Array.prototype.slice.call(arguments);
-                    const pc = new OrigRtc(...args);
-                    try {
-                        const updatePc = function () {
-                            const st = pc.connectionState || pc.iceConnectionState || "";
-                            if (st === "connected" || st === "connecting" || st === "checking") {
-                                activePeers.add(pc);
-                            } else if (st === "closed" || st === "failed" || st === "disconnected") {
+                const rtcHandler = cloneInto({
+                    construct: function (target, args) {
+                        const pc = Reflect.construct(target, args);
+                        try {
+                            const updatePc = exportToPage(function () {
+                                const st = pc.connectionState || pc.iceConnectionState || "";
+                                if (st === "connected" || st === "connecting" || st === "checking") {
+                                    activePeers.add(pc);
+                                } else if (st === "closed" || st === "failed" || st === "disconnected") {
+                                    activePeers.delete(pc);
+                                }
+                                syncCall();
+                            });
+                            pc.addEventListener("connectionstatechange", updatePc);
+                            pc.addEventListener("iceconnectionstatechange", updatePc);
+                            const origClose = pc.close.bind(pc);
+                            pc.close = exportToPage(function () {
                                 activePeers.delete(pc);
-                            }
-                            syncCall();
-                        };
-                        const exportedUpdatePc = exportToPage(updatePc);
-                        pc.addEventListener("connectionstatechange", exportedUpdatePc);
-                        pc.addEventListener("iceconnectionstatechange", exportedUpdatePc);
-                        const origClose = pc.close.bind(pc);
-                        pc.close = exportToPage(function () {
-                            activePeers.delete(pc);
-                            syncCall();
-                            return origClose();
-                        });
-                    } catch (e) {}
-                    return pc;
-                };
-                const exportedRtc = exportToPage(WrappedRtc);
-                exportedRtc.prototype = OrigRtc.prototype;
-                pageWin.RTCPeerConnection = exportedRtc;
+                                syncCall();
+                                return origClose();
+                            });
+                        } catch (e) {}
+                        return pc;
+                    }
+                }, pageWin, { cloneFunctions: true });
+
+                pageWin.RTCPeerConnection = new pageWin.Proxy(OrigRtc, rtcHandler);
             }
         } catch (e) {}
     }
@@ -270,7 +323,7 @@
                 }
                 if (lastAtTop === atTop) return;
                 lastAtTop = atTop;
-                browser.runtime.sendNativeMessage("webrift", { type: "scrollTop", atTop: !!atTop });
+                sendNativeSafe({ type: "scrollTop", atTop: !!atTop }).catch(() => {});
             } catch (err) {}
         }, { passive: true, capture: true });
     }
@@ -305,6 +358,7 @@
 
     function applyConfig(cfg) {
         if (!cfg) return;
+        configApplied = true;
         keepVisible = !!cfg.keepVisible;
         pullToRefresh = !!cfg.pullToRefresh;
         currentCss = cfg.customCss || "";
@@ -316,6 +370,25 @@
         }
     }
 
+    function connectAndFetchConfig(attempt) {
+        try {
+            const port = browser.runtime.connectNative("webrift");
+            port.onMessage.addListener((msg) => {
+                if (msg && msg.type === "config") {
+                    applyConfig(msg);
+                }
+            });
+        } catch (e) {}
+
+        sendNativeSafe({ type: "getConfig" })
+            .then((cfg) => applyConfig(cfg))
+            .catch(() => {
+                if (!configApplied && attempt < 5) {
+                    setTimeout(() => connectAndFetchConfig(attempt + 1), 150);
+                }
+            });
+    }
+
     // Synchronously install page-world shims at document_start before page scripts run.
     applyVisibilityShim();
     setupNotificationBridge();
@@ -324,18 +397,5 @@
         if (currentCss) applyCss();
     });
 
-    try {
-        const port = browser.runtime.connectNative("webrift");
-        port.onMessage.addListener((msg) => {
-            if (msg && msg.type === "config") {
-                applyConfig(msg);
-            }
-        });
-    } catch (e) {}
-
-    try {
-        browser.runtime.sendNativeMessage("webrift", { type: "getConfig" })
-            .then((cfg) => applyConfig(cfg))
-            .catch(() => {});
-    } catch (e) {}
+    connectAndFetchConfig(0);
 })();
