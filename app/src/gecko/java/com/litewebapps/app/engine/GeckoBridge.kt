@@ -123,7 +123,7 @@ object GeckoBridge {
         }
 
         private fun buildSessionSettings(item: WebAppItem): GeckoSessionSettings {
-            return GeckoSessionSettings.Builder()
+            val builder = GeckoSessionSettings.Builder()
                 .contextId(if (item.isolateEnvironment) item.profileName else null)
                 .useTrackingProtection(prefs.globalAdBlock && item.adBlockEnabled)
                 .userAgentMode(
@@ -133,9 +133,11 @@ object GeckoBridge {
                         GeckoSessionSettings.USER_AGENT_MODE_MOBILE
                     }
                 )
-                .userAgentOverride(item.customUserAgent.ifBlank { null })
                 .allowJavascript(item.javaScriptEnabled)
-                .build()
+            if (item.customUserAgent.isNotBlank()) {
+                builder.userAgentOverride(item.customUserAgent)
+            }
+            return builder.build()
         }
 
         private fun applyRuntimePreferences(item: WebAppItem) {
@@ -334,13 +336,13 @@ object GeckoBridge {
                     session: GeckoSession,
                     perm: GeckoSession.PermissionDelegate.ContentPermission
                 ): GeckoResult<Int> {
-                    val allowed = when (perm.type) {
-                        GeckoSession.PermissionDelegate.ContentPermission.PERMISSION_GEOLOCATION ->
+                    val allowed = when (perm.permission) {
+                        GeckoSession.PermissionDelegate.PERMISSION_GEOLOCATION ->
                             app.allowLocation
-                        GeckoSession.PermissionDelegate.ContentPermission.PERMISSION_DESKTOP_NOTIFICATION,
-                        GeckoSession.PermissionDelegate.ContentPermission.PERMISSION_AUTOPLAY_INAUDIBLE,
-                        GeckoSession.PermissionDelegate.ContentPermission.PERMISSION_AUTOPLAY_AUDIBLE,
-                        GeckoSession.PermissionDelegate.ContentPermission.PERMISSION_PERSISTENT_STORAGE ->
+                        GeckoSession.PermissionDelegate.PERMISSION_DESKTOP_NOTIFICATION,
+                        GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE,
+                        GeckoSession.PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE,
+                        GeckoSession.PermissionDelegate.PERMISSION_PERSISTENT_STORAGE ->
                             true
                         else -> true
                     }
