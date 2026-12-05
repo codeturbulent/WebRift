@@ -61,7 +61,11 @@ import com.litewebapps.app.data.AppPreferences
 import com.litewebapps.app.data.ExternalLinkMode
 import com.litewebapps.app.data.WebAppItem
 import com.litewebapps.app.data.WebAppRepository
+import com.litewebapps.app.data.WebEngine
 import com.litewebapps.app.databinding.ActivityWebAppBinding
+import com.litewebapps.app.engine.GeckoBridge
+import com.litewebapps.app.engine.GeckoEngineController
+import com.litewebapps.app.engine.GeckoHostCallbacks
 import com.litewebapps.app.service.KeepAliveService
 import com.litewebapps.app.util.AdBlockFilter
 import com.litewebapps.app.util.BiometricHelper
@@ -120,6 +124,10 @@ class WebAppActivity : AppCompatActivity() {
     private var webMediaOrCallActive: Boolean = false
     private var micPermissionGrantedInSession: Boolean = false
     private var lastSavedState: Bundle? = null
+    private var useGecko: Boolean = false
+    private var geckoController: GeckoEngineController? = null
+    private var pendingGeckoFileCallback: ((Array<Uri>?) -> Unit)? = null
+    private var pendingGeckoPermCallback: ((Boolean) -> Unit)? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -143,6 +151,24 @@ class WebAppActivity : AppCompatActivity() {
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val geckoCb = pendingGeckoFileCallback
+        if (geckoCb != null) {
+            pendingGeckoFileCallback = null
+            val data = result.data
+            val parsed = WebChromeClient.FileChooserParams.parseResult(result.resultCode, data)
+            if (parsed != null) {
+                geckoCb(parsed)
+                return@registerForActivityResult
+            }
+            val clip = data?.clipData
+            if (result.resultCode == RESULT_OK && clip != null && clip.itemCount > 0) {
+                geckoCb(Array(clip.itemCount) { i -> clip.getItemAt(i).uri })
+            } else {
+                geckoCb(null)
+            }
+            return@registerForActivityResult
+        }
+
         val callback = filePathCallback ?: return@registerForActivityResult
         filePathCallback = null
         val data = result.data
@@ -215,6 +241,12 @@ class WebAppActivity : AppCompatActivity() {
                 Toast.makeText(this, "Storage permission denied", Toast.LENGTH_SHORT).show()
             }
         }
+
+        pendingGeckoPermCallback?.let { gCb ->
+            pendingGeckoPermCallback = null
+            val allGranted = grants.values.all { it }
+            gCb(allGranted)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -273,6 +305,17 @@ class WebAppActivity : AppCompatActivity() {
         app.keepAwakeInBackground || webMediaOrCallActive
 
     private fun initializeWebViewAndLoad(savedInstanceState: Bundle?) {
+        useGecko = app.shouldUseGecko(prefs, GeckoBridge.isSupported())
+        if (useGecko) {
+            setupGeckoEngine()
+            applyUiVisibility()
+            syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
+            prepareCustomCss(forceRefresh = false)
+            geckoController?.loadUrl(app.normalizedUrl())
+            lastSavedState = null
+            return
+        }
+
         setupWebView()
         applyUiVisibility()
         syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
@@ -283,6 +326,117 @@ class WebAppActivity : AppCompatActivity() {
             webView.loadUrl(app.normalizedUrl())
         }
         lastSavedState = null
+    }
+
+    private fun setupGeckoEngine() {
+        binding.swipeRefresh.isEnabled = app.pullToRefresh
+        binding.swipeRefresh.setOnRefreshListener { geckoController?.reload() }
+        binding.swipeRefresh.setOnChildScrollUpCallback { _, _ -> !pageAtScrollTop }
+
+        geckoController = GeckoBridge.createController(
+            activity = this,
+            container = binding.webContainer,
+            app = app,
+            prefs = prefs,
+            resolvedCssProvider = { resolvedCustomCss },
+            callbacks = object : GeckoHostCallbacks {
+                override fun onProgressChanged(progress: Int) {
+                    binding.progressBar.progress = progress
+                    if (progress >= 100) {
+                        binding.progressBar.visibility = View.GONE
+                        binding.swipeRefresh.isRefreshing = false
+                    }
+                }
+
+                override fun onPageStarted(url: String) {
+                    pageAtScrollTop = true
+                    binding.progressBar.visibility = View.VISIBLE
+                    updateNavButtons()
+                }
+
+                override fun onPageFinished(url: String) {
+                    binding.progressBar.visibility = View.GONE
+                    binding.swipeRefresh.isRefreshing = false
+                    updateNavButtons()
+                }
+
+                override fun onNavigationStateChanged(canGoBack: Boolean, canGoForward: Boolean) {
+                    updateNavButtons()
+                }
+
+                override fun onTitleChanged(title: String) = Unit
+
+                override fun onUrlChanged(url: String) = Unit
+
+                override fun onFullscreenChanged(fullscreen: Boolean) {
+                    setSystemBarsVisible(!(fullscreen || app.immersiveMode))
+                    if (fullscreen) {
+                        binding.bottomNavCard.visibility = View.GONE
+                        binding.fabImmersiveControls.visibility = View.GONE
+                    } else {
+                        applyUiVisibility()
+                    }
+                }
+
+                override fun onExternalDownload(url: String, mimeType: String, contentDisposition: String) {
+                    val dl = PendingDownload(url, DESKTOP_USER_AGENT, contentDisposition, mimeType)
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                        !hasPerm(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    ) {
+                        pendingDownload = dl
+                        runtimePermissionLauncher.launch(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE))
+                    } else {
+                        enqueueDownload(dl)
+                    }
+                }
+
+                override fun onHandleExternalUrl(uri: Uri): Boolean = handleUrlNavigation(uri)
+
+                override fun onRequestAndroidPermissions(permissions: Array<String>, onResult: (Boolean) -> Unit) {
+                    val missing = permissions.filter { !hasPerm(it) }
+                    if (missing.isEmpty()) {
+                        onResult(true)
+                    } else {
+                        pendingGeckoPermCallback = onResult
+                        runtimePermissionLauncher.launch(missing.toTypedArray())
+                    }
+                }
+
+                override fun onRequestFileChooser(
+                    mimeTypes: Array<String>,
+                    multiple: Boolean,
+                    onResult: (Array<Uri>?) -> Unit
+                ) {
+                    pendingGeckoFileCallback = onResult
+                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = if (mimeTypes.size == 1) mimeTypes[0] else "*/*"
+                        if (mimeTypes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+                        if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                    try {
+                        fileChooserLauncher.launch(Intent.createChooser(intent, "Choose File"))
+                    } catch (_: Exception) {
+                        pendingGeckoFileCallback = null
+                        onResult(null)
+                    }
+                }
+
+                override fun onWebNotification(title: String, body: String) {
+                    postWebNotification(title, body)
+                }
+
+                override fun onCallStateChanged(active: Boolean, hasMic: Boolean) {
+                    webMediaOrCallActive = active
+                    if (hasMic) micPermissionGrantedInSession = true
+                    runOnUiThread { syncKeepAliveState(promptNotifications = false) }
+                }
+
+                override fun onScrollAtTopChanged(atTop: Boolean) {
+                    pageAtScrollTop = atTop
+                }
+            }
+        )
     }
 
     private fun syncKeepAliveState(promptNotifications: Boolean = false) {
@@ -319,6 +473,10 @@ class WebAppActivity : AppCompatActivity() {
         setIntent(intent)
         val target = resolveWebAppFromIntent(intent) ?: return
         if (target.id != app.id) {
+            if (target.shouldUseGecko(prefs, GeckoBridge.isSupported()) != useGecko) {
+                recreate()
+                return
+            }
             KeepAliveService.stop(this, app.id)
             webMediaOrCallActive = false
             micPermissionGrantedInSession = false
@@ -328,7 +486,10 @@ class WebAppActivity : AppCompatActivity() {
             syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
             updateRendererPriority()
             prepareCustomCss(forceRefresh = true)
-            if (::webView.isInitialized) {
+            if (useGecko) {
+                geckoController?.applySettings(app, resolvedCustomCss)
+                geckoController?.loadUrl(app.normalizedUrl())
+            } else if (::webView.isInitialized) {
                 webView.loadUrl(app.normalizedUrl())
             }
         }
@@ -337,15 +498,21 @@ class WebAppActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshAdBlockCache()
-        if (::webView.isInitialized) {
+        if (useGecko) {
+            geckoController?.setActive(true)
+        } else if (::webView.isInitialized) {
             webView.onResume()
             updateRendererPriority()
         }
     }
 
     override fun onPause() {
-        if (::webView.isInitialized && !shouldStayAwake()) {
-            webView.onPause()
+        if (!shouldStayAwake()) {
+            if (useGecko) {
+                geckoController?.setActive(false)
+            } else if (::webView.isInitialized) {
+                webView.onPause()
+            }
         }
         super.onPause()
     }
@@ -359,6 +526,8 @@ class WebAppActivity : AppCompatActivity() {
         }
         popupDialogs.toList().forEach { runCatching { it.dismiss() } }
         popupDialogs.clear()
+        geckoController?.destroy()
+        geckoController = null
         if (::webView.isInitialized) {
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()
@@ -766,7 +935,7 @@ class WebAppActivity : AppCompatActivity() {
                 MaterialAlertDialogBuilder(this)
                     .setTitle("Open External Link?")
                     .setMessage(uri.toString())
-                    .setNegativeButton("Stay in App") { _, _ -> webView.loadUrl(uri.toString()) }
+                    .setNegativeButton("Stay in App") { _, _ -> loadUrlActiveEngine(uri.toString()) }
                     .setPositiveButton("Open Browser") { _, _ -> launchExternalIntent(uri) }
                     .show()
                 true
@@ -889,11 +1058,18 @@ class WebAppActivity : AppCompatActivity() {
         }
 
         cssExecutor.execute {
-            val resolved = CssThemeResolver.resolveCss(this@WebAppActivity, raw, forceRefresh)
+            val resolved = CssThemeResolver.resolveCss(
+                this@WebAppActivity,
+                raw,
+                forceRefresh,
+                inlineExternalUrlsAsData = useGecko
+            )
             resolvedCustomCssSource = raw
             updatePreparedCssPayload(resolved)
             runOnUiThread {
-                if (pageCommitted && ::webView.isInitialized && !isDestroyed) {
+                if (useGecko) {
+                    geckoController?.applySettings(app, resolved)
+                } else if (pageCommitted && ::webView.isInitialized && !isDestroyed) {
                     injectCustomCss()
                 }
             }
@@ -1179,36 +1355,40 @@ class WebAppActivity : AppCompatActivity() {
     private inner class WebNotificationBridge {
         @JavascriptInterface
         fun show(title: String?, body: String?) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                !hasPerm(Manifest.permission.POST_NOTIFICATIONS)
-            ) {
-                return
-            }
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            if (nm.getNotificationChannel(KeepAliveService.WEB_NOTIFY_CHANNEL_ID) == null) {
-                val channel = NotificationChannel(
-                    KeepAliveService.WEB_NOTIFY_CHANNEL_ID,
-                    "Web App Alerts",
-                    NotificationManager.IMPORTANCE_DEFAULT
-                )
-                nm.createNotificationChannel(channel)
-            }
-            val openIntent = ShortcutHelper.buildLaunchIntent(this@WebAppActivity, app, AppPreferences(this@WebAppActivity).separateWindows)
-            val pending = PendingIntent.getActivity(
-                this@WebAppActivity,
-                app.id.hashCode(),
-                openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val notification = NotificationCompat.Builder(this@WebAppActivity, KeepAliveService.WEB_NOTIFY_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_shield)
-                .setContentTitle(title?.ifBlank { app.name } ?: app.name)
-                .setContentText(body.orEmpty())
-                .setAutoCancel(true)
-                .setContentIntent(pending)
-                .build()
-            nm.notify((app.id + title).hashCode(), notification)
+            postWebNotification(title, body)
         }
+    }
+
+    private fun postWebNotification(title: String?, body: String?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPerm(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            return
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(KeepAliveService.WEB_NOTIFY_CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                KeepAliveService.WEB_NOTIFY_CHANNEL_ID,
+                "Web App Alerts",
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+            nm.createNotificationChannel(channel)
+        }
+        val openIntent = ShortcutHelper.buildLaunchIntent(this@WebAppActivity, app, AppPreferences(this@WebAppActivity).separateWindows)
+        val pending = PendingIntent.getActivity(
+            this@WebAppActivity,
+            app.id.hashCode(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this@WebAppActivity, KeepAliveService.WEB_NOTIFY_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_shield)
+            .setContentTitle(title?.ifBlank { app.name } ?: app.name)
+            .setContentText(body.orEmpty())
+            .setAutoCancel(true)
+            .setContentIntent(pending)
+            .build()
+        nm.notify((app.id + title).hashCode(), notification)
     }
 
     private fun enqueueDownload(dl: PendingDownload) {
@@ -1265,23 +1445,50 @@ class WebAppActivity : AppCompatActivity() {
         }
     }
 
+    private fun reloadActiveEngine() {
+        if (useGecko) geckoController?.reload() else if (::webView.isInitialized) webView.reload()
+    }
+
+    private fun loadUrlActiveEngine(url: String) {
+        if (useGecko) geckoController?.loadUrl(url) else if (::webView.isInitialized) webView.loadUrl(url)
+    }
+
+    private fun canGoBackActive(): Boolean =
+        if (useGecko) geckoController?.canGoBack() == true else ::webView.isInitialized && webView.canGoBack()
+
+    private fun canGoForwardActive(): Boolean =
+        if (useGecko) geckoController?.canGoForward() == true else ::webView.isInitialized && webView.canGoForward()
+
+    private fun currentUrlActive(): String? =
+        if (useGecko) geckoController?.currentUrl() else if (::webView.isInitialized) webView.url else null
+
+    private fun currentTitleActive(): String? =
+        if (useGecko) geckoController?.currentTitle() else if (::webView.isInitialized) webView.title else null
+
     private fun setupNavigationControls() {
         binding.btnBack.setOnClickListener {
-            if (webView.canGoBack()) webView.goBack() else navigateOutWithoutClosing()
+            if (canGoBackActive()) {
+                if (useGecko) geckoController?.goBack() else webView.goBack()
+            } else {
+                navigateOutWithoutClosing()
+            }
         }
         binding.btnForward.setOnClickListener {
-            if (webView.canGoForward()) webView.goForward()
+            if (canGoForwardActive()) {
+                if (useGecko) geckoController?.goForward() else webView.goForward()
+            }
         }
-        binding.btnReload.setOnClickListener { webView.reload() }
+        binding.btnReload.setOnClickListener { reloadActiveEngine() }
         binding.btnShare.setOnClickListener { shareCurrentUrl() }
         binding.btnControls.setOnClickListener { showQuickControlsDialog() }
         binding.fabImmersiveControls.setOnClickListener { showQuickControlsDialog() }
     }
 
     private fun updateNavButtons() {
+        val canFwd = canGoForwardActive()
         binding.btnBack.isEnabled = true
-        binding.btnForward.isEnabled = webView.canGoForward()
-        binding.btnForward.alpha = if (webView.canGoForward()) 1f else 0.38f
+        binding.btnForward.isEnabled = canFwd
+        binding.btnForward.alpha = if (canFwd) 1f else 0.38f
     }
 
     private fun applyUiVisibility() {
@@ -1304,23 +1511,24 @@ class WebAppActivity : AppCompatActivity() {
     }
 
     private fun shareCurrentUrl() {
-        val currentUrl = webView.url ?: app.normalizedUrl()
+        val currentUrl = currentUrlActive() ?: app.normalizedUrl()
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, webView.title ?: app.name)
+            putExtra(Intent.EXTRA_SUBJECT, currentTitleActive() ?: app.name)
             putExtra(Intent.EXTRA_TEXT, currentUrl)
         }
         startActivity(Intent.createChooser(shareIntent, "Share Link"))
     }
 
     private fun showQuickControlsDialog() {
-        val currentUrl = webView.url ?: app.normalizedUrl()
-        val envBadge = if (app.isolateEnvironment && boundProfile != null) {
-            "Isolated Sandbox (${app.profileName.take(12)})"
-        } else if (app.isolateEnvironment) {
-            "Isolated (Fallback WebView)"
-        } else {
-            "Shared Default Session"
+        val currentUrl = currentUrlActive() ?: app.normalizedUrl()
+        val engineLabel = if (useGecko) "Gecko (Firefox)" else "System WebView"
+        val envBadge = when {
+            useGecko && app.isolateEnvironment -> "Gecko Container (${app.profileName.take(12)})"
+            useGecko -> "Gecko Default Session"
+            app.isolateEnvironment && boundProfile != null -> "Isolated Sandbox (${app.profileName.take(12)})"
+            app.isolateEnvironment -> "Isolated (Fallback WebView)"
+            else -> "Shared Default Session"
         }
 
         val options = arrayOf(
@@ -1329,6 +1537,7 @@ class WebAppActivity : AppCompatActivity() {
             if (app.desktopMode) "Switch to Mobile Mode" else "Switch to Desktop Mode",
             if (app.adBlockEnabled) "Disable Ad Blocker" else "Enable Ad Blocker",
             if (app.keepAwakeInBackground) "Keep Awake in Background: ON" else "Keep Awake in Background: OFF",
+            if (useGecko) "Engine: Gecko (Switch to WebView)" else "Engine: WebView (Switch to Gecko)",
             "Copy Current URL",
             "Open in External Browser",
             "Pin Shortcut to Home Screen",
@@ -1339,32 +1548,43 @@ class WebAppActivity : AppCompatActivity() {
         )
 
         MaterialAlertDialogBuilder(this)
-            .setTitle("${app.name}\n$envBadge")
+            .setTitle("${app.name}\n$engineLabel • $envBadge")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> webView.reload()
-                    1 -> webView.loadUrl(app.normalizedUrl())
+                    0 -> reloadActiveEngine()
+                    1 -> loadUrlActiveEngine(app.normalizedUrl())
                     2 -> {
                         app = app.copy(desktopMode = !app.desktopMode)
                         repository.save(app)
-                        configureWebViewSettings()
-                        webView.reload()
+                        if (useGecko) {
+                            geckoController?.applySettings(app, resolvedCustomCss)
+                        } else {
+                            configureWebViewSettings()
+                        }
+                        reloadActiveEngine()
                     }
                     3 -> {
                         app = app.copy(adBlockEnabled = !app.adBlockEnabled)
                         repository.save(app)
-                        webView.reload()
+                        if (useGecko) {
+                            geckoController?.applySettings(app, resolvedCustomCss)
+                        }
+                        reloadActiveEngine()
                     }
                     4 -> {
                         app = app.copy(keepAwakeInBackground = !app.keepAwakeInBackground)
                         repository.save(app)
                         syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
-                        updateRendererPriority()
-                        if (::webView.isInitialized && app.javaScriptEnabled) {
-                            webView.evaluateJavascript(
-                                "window.__litewebKeepVisible = ${shouldStayAwake()};",
-                                null
-                            )
+                        if (useGecko) {
+                            geckoController?.applySettings(app, resolvedCustomCss)
+                        } else {
+                            updateRendererPriority()
+                            if (::webView.isInitialized && app.javaScriptEnabled) {
+                                webView.evaluateJavascript(
+                                    "window.__litewebKeepVisible = ${shouldStayAwake()};",
+                                    null
+                                )
+                            }
                         }
                         val msg = if (app.keepAwakeInBackground) {
                             "Keep Awake enabled (staying active in background)"
@@ -1374,21 +1594,38 @@ class WebAppActivity : AppCompatActivity() {
                         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     }
                     5 -> {
+                        if (!GeckoBridge.isSupported()) {
+                            Toast.makeText(
+                                this,
+                                "Gecko engine requires the WebRift Gecko APK",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            val nextEngine = if (useGecko) WebEngine.WEBVIEW else WebEngine.GECKO
+                            app = app.copy(engine = nextEngine)
+                            repository.save(app)
+                            recreate()
+                        }
+                    }
+                    6 -> {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("URL", currentUrl))
                         Toast.makeText(this, "Copied URL", Toast.LENGTH_SHORT).show()
                     }
-                    6 -> launchExternalIntent(Uri.parse(currentUrl))
-                    7 -> ShortcutHelper.pinShortcut(this, app)
-                    8 -> AddEditWebAppSheet.show(this, app, onPickSvg = svgPicker::pickSvg, onPickCss = svgPicker::pickCss) { updated ->
+                    7 -> launchExternalIntent(Uri.parse(currentUrl))
+                    8 -> ShortcutHelper.pinShortcut(this, app)
+                    9 -> AddEditWebAppSheet.show(this, app, onPickSvg = svgPicker::pickSvg, onPickCss = svgPicker::pickCss) { updated ->
+                        val engineChanged = updated.shouldUseGecko(prefs, GeckoBridge.isSupported()) != useGecko
                         val cssChanged = updated.customCss != app.customCss
                         app = updated
                         repository.save(updated)
+                        if (engineChanged) {
+                            recreate()
+                            return@show
+                        }
                         setupTaskIdentity()
-                        configureWebViewSettings()
                         applyUiVisibility()
                         syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
-                        updateRendererPriority()
                         if (cssChanged) {
                             resolvedCustomCss = ""
                             resolvedCustomCssSource = ""
@@ -1397,14 +1634,28 @@ class WebAppActivity : AppCompatActivity() {
                             injectedCssKeyForPage = ""
                             prepareCustomCss(forceRefresh = true)
                         }
-                        webView.reload()
-                    }
-                    9 -> {
-                        WebIsolationHelper.clearAppEnvironment(app, webView)
-                        webView.loadUrl(app.normalizedUrl())
-                        Toast.makeText(this, R.string.data_cleared, Toast.LENGTH_SHORT).show()
+                        if (useGecko) {
+                            geckoController?.applySettings(app, resolvedCustomCss)
+                        } else {
+                            configureWebViewSettings()
+                            updateRendererPriority()
+                        }
+                        reloadActiveEngine()
                     }
                     10 -> {
+                        if (useGecko) {
+                            geckoController?.destroy()
+                            geckoController = null
+                            WebIsolationHelper.clearAppEnvironment(app, context = this)
+                            setupGeckoEngine()
+                            geckoController?.loadUrl(app.normalizedUrl())
+                        } else {
+                            WebIsolationHelper.clearAppEnvironment(app, webView, context = this)
+                            webView.loadUrl(app.normalizedUrl())
+                        }
+                        Toast.makeText(this, R.string.data_cleared, Toast.LENGTH_SHORT).show()
+                    }
+                    11 -> {
                         startActivity(
                             Intent(this, MainActivity::class.java).apply {
                                 addFlags(
@@ -1415,7 +1666,7 @@ class WebAppActivity : AppCompatActivity() {
                             }
                         )
                     }
-                    11 -> finishAndRemoveTask()
+                    12 -> finishAndRemoveTask()
                 }
             }
             .show()
@@ -1428,8 +1679,8 @@ class WebAppActivity : AppCompatActivity() {
                     webView.webChromeClient?.onHideCustomView()
                     return
                 }
-                if (::webView.isInitialized && webView.canGoBack()) {
-                    webView.goBack()
+                if (canGoBackActive()) {
+                    if (useGecko) geckoController?.goBack() else webView.goBack()
                     return
                 }
                 navigateOutWithoutClosing()

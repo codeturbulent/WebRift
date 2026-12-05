@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    name: Compile Lightweight APK
+    name: Compile Lite & Gecko APKs
     runs-on: ubuntu-latest
 
     steps:
@@ -58,29 +58,37 @@ jobs:
             echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
           fi
 
-      - name: Build Release & Debug APKs
-        run: gradle assembleRelease assembleDebug --no-daemon
+      - name: Build Lite & Gecko APKs
+        run: gradle assembleLiteRelease assembleGeckoRelease assembleLiteDebug --no-daemon
 
       - name: Report APK sizes
-        run: ls -lh app/build/outputs/apk/release/*.apk app/build/outputs/apk/debug/*.apk
+        run: ls -lh app/build/outputs/apk/*/*/*.apk
 
       - name: Rename APKs for release
         run: |
-          cp app/build/outputs/apk/release/app-release.apk WebRift-release.apk
-          cp app/build/outputs/apk/debug/app-debug.apk WebRift-debug.apk
+          cp app/build/outputs/apk/lite/release/app-lite-release.apk WebRift-lite-release.apk
+          cp app/build/outputs/apk/gecko/release/app-gecko-release.apk WebRift-gecko-arm64-release.apk
+          cp app/build/outputs/apk/lite/debug/app-lite-debug.apk WebRift-lite-debug.apk
 
-      - name: Upload Release APK artifact
+      - name: Upload Lite Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WebRift-release-apk
-          path: WebRift-release.apk
+          name: WebRift-lite-release-apk
+          path: WebRift-lite-release.apk
           if-no-files-found: error
 
-      - name: Upload Debug APK artifact
+      - name: Upload Gecko Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WebRift-debug-apk
-          path: WebRift-debug.apk
+          name: WebRift-gecko-arm64-release-apk
+          path: WebRift-gecko-arm64-release.apk
+          if-no-files-found: error
+
+      - name: Upload Lite Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebRift-lite-debug-apk
+          path: WebRift-lite-debug.apk
           if-no-files-found: error
 
       - name: Create GitHub Release
@@ -90,6 +98,7 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v1.0.{0}', github.run_number) }}
           name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('WebRift v1.0.{0}', github.run_number) }}
           files: |
-            WebRift-release.apk
-            WebRift-debug.apk
+            WebRift-lite-release.apk
+            WebRift-gecko-arm64-release.apk
+            WebRift-lite-debug.apk
           generate_release_notes: true

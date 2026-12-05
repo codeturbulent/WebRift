@@ -16,10 +16,12 @@ import android.widget.Toast
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.litewebapps.app.BuildConfig
 import com.litewebapps.app.R
 import com.litewebapps.app.data.ExternalLinkMode
 import com.litewebapps.app.data.IconMode
 import com.litewebapps.app.data.WebAppItem
+import com.litewebapps.app.data.WebEngine
 import com.litewebapps.app.databinding.BottomSheetAddEditAppBinding
 import com.litewebapps.app.util.FaviconManager
 import java.util.UUID
@@ -45,6 +47,7 @@ object AddEditWebAppSheet {
         var selectedColor = existing?.accentColor ?: WebAppItem.DEFAULT_ACCENT_COLOR
         var selectedExternalMode = existing?.externalLinkMode ?: ExternalLinkMode.IN_APP
         var selectedIconMode = existing?.iconMode ?: IconMode.FAVICON
+        var selectedEngine = existing?.engine ?: WebEngine.FOLLOW_DEFAULT
         var customSvgData = existing?.customSvg.orEmpty()
         var renderedSvgPreview: Bitmap? = existing?.let {
             FaviconManager.getCachedCustomSvgIcon(context, it.id)
@@ -119,6 +122,28 @@ object AddEditWebAppSheet {
                 IconMode.CUSTOM_SVG -> R.id.btnIconSvg
             }
         )
+        binding.toggleAppEngine.check(
+            when (selectedEngine) {
+                WebEngine.WEBVIEW -> R.id.btnAppEngineWebView
+                WebEngine.GECKO -> R.id.btnAppEngineGecko
+                WebEngine.FOLLOW_DEFAULT -> R.id.btnAppEngineDefault
+            }
+        )
+        binding.toggleAppEngine.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            if (checkedId == R.id.btnAppEngineGecko && !BuildConfig.GECKO_SUPPORTED) {
+                Toast.makeText(
+                    context,
+                    "Gecko engine requires the WebRift Gecko APK (falling back to WebView here)",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            selectedEngine = when (checkedId) {
+                R.id.btnAppEngineWebView -> WebEngine.WEBVIEW
+                R.id.btnAppEngineGecko -> WebEngine.GECKO
+                else -> WebEngine.FOLLOW_DEFAULT
+            }
+        }
         updateIconPreview()
 
         binding.toggleIconMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
@@ -273,6 +298,7 @@ object AddEditWebAppSheet {
                 showToolbar = binding.swShowToolbar.isChecked,
                 pullToRefresh = binding.swPullRefresh.isChecked,
                 keepAwakeInBackground = binding.swKeepAwake.isChecked,
+                engine = selectedEngine,
                 externalLinkMode = selectedExternalMode,
                 customCss = binding.etCustomCss.text?.toString()?.trim().orEmpty(),
                 customJs = binding.etCustomJs.text?.toString()?.trim().orEmpty(),

@@ -36,17 +36,28 @@ object CssThemeResolver {
         override fun sizeOf(key: String, value: String): Int = value.length * 2
     }
 
-    fun resolveCss(context: Context, rawCss: String, forceRefresh: Boolean = false): String {
+    fun resolveCss(
+        context: Context,
+        rawCss: String,
+        forceRefresh: Boolean = false,
+        inlineExternalUrlsAsData: Boolean = false
+    ): String {
         val trimmed = rawCss.trim()
         if (trimmed.isEmpty()) return ""
-        val key = sha256(trimmed)
+        val key = sha256("${if (inlineExternalUrlsAsData) "data:" else "proxy:"}$trimmed")
         if (!forceRefresh) {
             synchronized(resolvedCache) { resolvedCache.get(key) }?.let { return it }
         }
         val visited = HashSet<String>()
-        val resolved = resolveRecursive(context, trimmed, baseUri = null, depth = 0, visited = visited)
-            .replace(CHARSET_REGEX, "")
-        if (resolved.length * 2 <= 2 * 1024 * 1024) {
+        val resolved = resolveRecursive(
+            context,
+            trimmed,
+            baseUri = null,
+            depth = 0,
+            visited = visited,
+            inlineExternalUrlsAsData = inlineExternalUrlsAsData
+        ).replace(CHARSET_REGEX, "")
+        if (resolved.length * 2 <= 3 * 1024 * 1024) {
             synchronized(resolvedCache) { resolvedCache.put(key, resolved) }
         }
         return resolved
@@ -92,7 +103,8 @@ object CssThemeResolver {
         css: String,
         baseUri: URI?,
         depth: Int,
-        visited: MutableSet<String>
+        visited: MutableSet<String>,
+        inlineExternalUrlsAsData: Boolean
     ): String {
         if (depth > 4) return css
 
@@ -101,7 +113,7 @@ object CssThemeResolver {
         var lastIndex = 0
         for (match in IMPORT_REGEX.findAll(css)) {
             val before = css.substring(lastIndex, match.range.first)
-            sb.append(rewriteUrls(before, baseUri))
+            sb.append(rewriteUrls(context, before, baseUri, inlineExternalUrlsAsData))
             lastIndex = match.range.last + 1
 
             val rawImportUrl = (match.groupValues[2].ifEmpty { match.groupValues[4] }).trim()
@@ -121,8 +133,14 @@ object CssThemeResolver {
             val fetchedCss = fetchCssText(context, resolvedUrl)
             if (fetchedCss != null) {
                 val childBase = runCatching { URI(resolvedUrl) }.getOrNull()
-                val inlined = resolveRecursive(context, fetchedCss, childBase, depth + 1, visited)
-                    .replace(CHARSET_REGEX, "")
+                val inlined = resolveRecursive(
+                    context,
+                    fetchedCss,
+                    childBase,
+                    depth + 1,
+                    visited,
+                    inlineExternalUrlsAsData
+                ).replace(CHARSET_REGEX, "")
                 if (mediaQuery.isNotEmpty()) {
                     sb.append("@media ").append(mediaQuery).append(" {\n").append(inlined).append("\n}\n")
                 } else {
@@ -130,11 +148,16 @@ object CssThemeResolver {
                 }
             }
         }
-        sb.append(rewriteUrls(css.substring(lastIndex), baseUri))
+        sb.append(rewriteUrls(context, css.substring(lastIndex), baseUri, inlineExternalUrlsAsData))
         return sb.toString()
     }
 
-    private fun rewriteUrls(cssChunk: String, baseUri: URI?): String {
+    private fun rewriteUrls(
+        context: Context,
+        cssChunk: String,
+        baseUri: URI?,
+        inlineExternalUrlsAsData: Boolean
+    ): String {
         return URL_FUNC_REGEX.replace(cssChunk) { match ->
             val raw = match.groupValues[2].trim()
             if (raw.isEmpty() ||
@@ -149,11 +172,37 @@ object CssThemeResolver {
                 if (abs.startsWith("http://", ignoreCase = true) ||
                     abs.startsWith("https://", ignoreCase = true)
                 ) {
-                    "url('$ASSET_PATH?$QUERY_URL=${Uri.encode(abs)}')"
+                    if (inlineExternalUrlsAsData) {
+                        fetchAsDataUri(context, abs)?.let { "url('$it')" } ?: "url('$abs')"
+                    } else {
+                        "url('$ASSET_PATH?$QUERY_URL=${Uri.encode(abs)}')"
+                    }
                 } else {
                     match.value
                 }
             }
+        }
+    }
+
+    private fun fetchAsDataUri(context: Context, targetUrl: String): String? {
+        return try {
+            val cacheDir = File(context.cacheDir, "css_assets").apply { if (!exists()) mkdirs() }
+            val hash = sha256(targetUrl)
+            val dataFile = File(cacheDir, "$hash.bin")
+            val mimeFile = File(cacheDir, "$hash.mime")
+            if (!dataFile.exists() || dataFile.length() == 0L) {
+                val downloaded = fetchBytes(targetUrl, accept = "*/*", maxBytes = 3 * 1024 * 1024)
+                    ?: return null
+                val mime = inferMimeType(targetUrl, downloaded.first)
+                dataFile.writeBytes(downloaded.second)
+                mimeFile.writeText(mime)
+            }
+            if (dataFile.length() > 3 * 1024 * 1024) return null
+            val mime = if (mimeFile.exists()) mimeFile.readText().trim().ifEmpty { "application/octet-stream" } else "application/octet-stream"
+            val b64 = android.util.Base64.encodeToString(dataFile.readBytes(), android.util.Base64.NO_WRAP)
+            "data:$mime;base64,$b64"
+        } catch (_: Exception) {
+            null
         }
     }
 

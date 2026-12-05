@@ -13,6 +13,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.litewebapps.app.BuildConfig
 import com.litewebapps.app.R
 import com.litewebapps.app.data.AppPreferences
 import com.litewebapps.app.data.WebAppRepository
@@ -88,6 +89,17 @@ class SettingsActivity : AppCompatActivity() {
         }
         binding.toggleTheme.check(checkedThemeBtn)
         binding.swDynamicColors.isChecked = prefs.dynamicColors
+        val checkedEngineBtn = if (BuildConfig.GECKO_SUPPORTED && prefs.defaultEngine == AppPreferences.ENGINE_GECKO) {
+            R.id.btnEngineGecko
+        } else {
+            R.id.btnEngineWebView
+        }
+        binding.toggleEngine.check(checkedEngineBtn)
+        binding.tvEngineStatus.text = if (BuildConfig.GECKO_SUPPORTED) {
+            "Both System WebView and Mozilla GeckoView are bundled. You can also override the engine per web app."
+        } else {
+            "Lite build includes System WebView only (~1.8 MB). Install WebRift-gecko-arm64 from Releases to enable GeckoView."
+        }
         binding.swSeparateWindows.isChecked = prefs.separateWindows
         binding.swGlobalAdBlock.isChecked = prefs.globalAdBlock
 
@@ -117,6 +129,24 @@ class SettingsActivity : AppCompatActivity() {
         binding.swDynamicColors.setOnCheckedChangeListener { _, checked ->
             prefs.dynamicColors = checked
             Toast.makeText(this, "Restart app to apply dynamic color change", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.toggleEngine.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            if (checkedId == R.id.btnEngineGecko && !BuildConfig.GECKO_SUPPORTED) {
+                binding.toggleEngine.check(R.id.btnEngineWebView)
+                Toast.makeText(
+                    this,
+                    "Gecko engine requires the Gecko edition APK",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@addOnButtonCheckedListener
+            }
+            prefs.defaultEngine = if (checkedId == R.id.btnEngineGecko) {
+                AppPreferences.ENGINE_GECKO
+            } else {
+                AppPreferences.ENGINE_WEBVIEW
+            }
         }
 
         binding.swSeparateWindows.setOnCheckedChangeListener { _, checked ->

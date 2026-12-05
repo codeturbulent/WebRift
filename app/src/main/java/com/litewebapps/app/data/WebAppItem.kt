@@ -26,6 +26,17 @@ enum class IconMode(val key: String) {
     }
 }
 
+enum class WebEngine(val key: String) {
+    FOLLOW_DEFAULT("default"),
+    WEBVIEW("webview"),
+    GECKO("gecko");
+
+    companion object {
+        fun fromKey(key: String?): WebEngine =
+            entries.firstOrNull { it.key == key } ?: FOLLOW_DEFAULT
+    }
+}
+
 /**
  * Represents a single saved web app entry and its isolated environment settings.
  */
@@ -57,6 +68,7 @@ data class WebAppItem(
     val showToolbar: Boolean = true,
     val pullToRefresh: Boolean = true,
     val keepAwakeInBackground: Boolean = false,
+    val engine: WebEngine = WebEngine.FOLLOW_DEFAULT,
     val externalLinkMode: ExternalLinkMode = ExternalLinkMode.IN_APP,
     val customCss: String = "",
     val customJs: String = "",
@@ -74,6 +86,15 @@ data class WebAppItem(
     }
 
     fun normalizedUrl(): String = normalizeUrl(url)
+
+    fun shouldUseGecko(prefs: AppPreferences, geckoSupported: Boolean): Boolean {
+        if (!geckoSupported) return false
+        return when (engine) {
+            WebEngine.GECKO -> true
+            WebEngine.WEBVIEW -> false
+            WebEngine.FOLLOW_DEFAULT -> prefs.defaultEngine == AppPreferences.ENGINE_GECKO
+        }
+    }
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -103,6 +124,7 @@ data class WebAppItem(
         put("showToolbar", showToolbar)
         put("pullToRefresh", pullToRefresh)
         put("keepAwakeInBackground", keepAwakeInBackground)
+        put("engine", engine.key)
         put("externalLinkMode", externalLinkMode.key)
         put("customCss", customCss)
         put("customJs", customJs)
@@ -167,6 +189,7 @@ data class WebAppItem(
                 showToolbar = obj.optBoolean("showToolbar", true),
                 pullToRefresh = obj.optBoolean("pullToRefresh", true),
                 keepAwakeInBackground = obj.optBoolean("keepAwakeInBackground", false),
+                engine = WebEngine.fromKey(obj.optString("engine")),
                 externalLinkMode = ExternalLinkMode.fromKey(obj.optString("externalLinkMode")),
                 customCss = obj.optString("customCss", ""),
                 customJs = obj.optString("customJs", ""),

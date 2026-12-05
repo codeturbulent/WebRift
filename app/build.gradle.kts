@@ -22,6 +22,21 @@ android {
         localeFilters += listOf("en")
     }
 
+    flavorDimensions += "engine"
+    productFlavors {
+        create("lite") {
+            dimension = "engine"
+            buildConfigField("boolean", "GECKO_SUPPORTED", "false")
+        }
+        create("gecko") {
+            dimension = "engine"
+            buildConfigField("boolean", "GECKO_SUPPORTED", "true")
+            ndk {
+                abiFilters += listOf("arm64-v8a")
+            }
+        }
+    }
+
     signingConfigs {
         create("release") {
             val keystorePath = System.getenv("KEYSTORE_PATH")
@@ -96,4 +111,5 @@ dependencies {
     implementation("androidx.webkit:webkit:1.18.0")
     implementation("androidx.biometric:biometric:1.4.0")
     implementation("com.google.android.material:material:1.14.0")
+    add("geckoImplementation", "org.mozilla.geckoview:geckoview-arm64-v8a:161.0.20261130185826")
 }

@@ -37,6 +37,10 @@ class AppPreferences(context: Context) {
         get() = prefs.getStringSet(KEY_CUSTOM_BLOCKED_HOSTS, emptySet())?.toSet() ?: emptySet()
         set(value) = prefs.edit().putStringSet(KEY_CUSTOM_BLOCKED_HOSTS, value).apply()
 
+    var defaultEngine: String
+        get() = prefs.getString(KEY_DEFAULT_ENGINE, ENGINE_WEBVIEW) ?: ENGINE_WEBVIEW
+        set(value) = prefs.edit().putString(KEY_DEFAULT_ENGINE, value).apply()
+
     fun applyThemeMode() {
         val mode = when (themeMode) {
             THEME_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
@@ -55,6 +59,7 @@ class AppPreferences(context: Context) {
         private const val KEY_SEPARATE_WINDOWS = "separate_windows"
         private const val KEY_GLOBAL_AD_BLOCK = "global_ad_block"
         private const val KEY_CUSTOM_BLOCKED_HOSTS = "custom_blocked_hosts"
+        private const val KEY_DEFAULT_ENGINE = "default_engine"
 
         const val THEME_SYSTEM = 0
         const val THEME_LIGHT = 1
@@ -64,5 +69,8 @@ class AppPreferences(context: Context) {
         const val SORT_RECENT = 1
         const val SORT_NAME = 2
         const val SORT_FAVORITES = 3
+
+        const val ENGINE_WEBVIEW = "webview"
+        const val ENGINE_GECKO = "gecko"
     }
 }

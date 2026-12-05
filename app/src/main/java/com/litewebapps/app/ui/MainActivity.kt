@@ -368,7 +368,7 @@ class MainActivity : AppCompatActivity() {
                     refreshCatalog()
                 }
                 MENU_CLEAR_DATA -> {
-                    WebIsolationHelper.clearAppEnvironment(item)
+                    WebIsolationHelper.clearAppEnvironment(item, context = this)
                     Toast.makeText(this, R.string.data_cleared, Toast.LENGTH_SHORT).show()
                 }
                 MENU_DELETE -> confirmDelete(item)
@@ -384,7 +384,7 @@ class MainActivity : AppCompatActivity() {
             .setMessage("This removes the app and clears its enclosed cookies & site storage.")
             .setNegativeButton(R.string.cancel, null)
             .setPositiveButton(R.string.delete) { _, _ ->
-                WebIsolationHelper.clearAppEnvironment(item)
+                WebIsolationHelper.clearAppEnvironment(item, context = this)
                 FaviconManager.deleteIcon(this, item.id)
                 repository.delete(item.id)
                 refreshCatalog()

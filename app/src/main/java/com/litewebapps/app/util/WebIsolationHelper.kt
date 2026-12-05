@@ -1,5 +1,6 @@
 package com.litewebapps.app.util
 
+import android.content.Context
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -8,6 +9,7 @@ import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.litewebapps.app.data.WebAppItem
+import com.litewebapps.app.engine.GeckoBridge
 
 /**
  * Manages per-app isolated Chromium storage profiles (cookies, localStorage, IndexedDB, cache).
@@ -36,7 +38,12 @@ object WebIsolationHelper {
     /**
      * Clears cookies & site storage strictly for this app's enclosed environment.
      */
-    fun clearAppEnvironment(app: WebAppItem, activeWebView: WebView? = null): Boolean {
+    fun clearAppEnvironment(
+        app: WebAppItem,
+        activeWebView: WebView? = null,
+        context: Context? = null
+    ): Boolean {
+        context?.let { GeckoBridge.clearContextData(it, app.profileName) }
         activeWebView?.clearCache(true)
         activeWebView?.clearHistory()
         activeWebView?.clearFormData()
