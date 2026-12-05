@@ -3,11 +3,14 @@ package com.litewebapps.app.engine
 import android.app.Dialog
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.View
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import androidx.annotation.UiThread
 import androidx.fragment.app.FragmentActivity
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.litewebapps.app.R
@@ -16,24 +19,36 @@ import com.litewebapps.app.data.WebAppItem
 import com.litewebapps.app.util.AdBlockFilter
 import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
+import org.mozilla.geckoview.ContentBlocking
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoRuntimeSettings
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.MediaSession
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebResponse
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Mozilla GeckoView implementation for the 'gecko' product flavor.
  */
 object GeckoBridge {
+    private const val BRIDGE_EXT_URI = "resource://android/assets/webrift_gecko_bridge/"
+    private const val BRIDGE_EXT_ID = "webrift-bridge@webrift.app"
+    private const val NATIVE_APP_ID = "webrift"
+
     private val runtimeLock = Any()
+
     @Volatile
     private var runtime: GeckoRuntime? = null
+
     @Volatile
     private var bridgeExtension: WebExtension? = null
+
+    @Volatile
+    private var extensionFuture: GeckoResult<WebExtension>? = null
 
     fun isSupported(): Boolean = true
 
@@ -41,25 +56,31 @@ object GeckoBridge {
         runtime?.let { return it }
         synchronized(runtimeLock) {
             runtime?.let { return it }
+            val blockingSettings = ContentBlocking.Settings.Builder()
+                .antiTracking(ContentBlocking.AntiTracking.DEFAULT)
+                .enhancedTrackingProtectionLevel(ContentBlocking.EtpLevel.STRICT)
+                .build()
             val settings = GeckoRuntimeSettings.Builder()
                 .javaScriptEnabled(true)
                 .preferredColorScheme(GeckoRuntimeSettings.COLOR_SCHEME_SYSTEM)
+                .contentBlocking(blockingSettings)
                 .build()
             val created = GeckoRuntime.create(context.applicationContext, settings)
-            created.webExtensionController
-                .ensureBuiltIn("resource://android/assets/webrift_gecko_bridge/", "webrift-bridge@webrift.app")
-                .accept(
-                    { ext -> bridgeExtension = ext },
-                    { _ -> }
-                )
+            val install = created.webExtensionController
+                .ensureBuiltIn(BRIDGE_EXT_URI, BRIDGE_EXT_ID)
+            install.accept(
+                { ext -> bridgeExtension = ext },
+                { _ -> }
+            )
+            extensionFuture = install
             runtime = created
             return created
         }
     }
 
     fun clearContextData(context: Context, profileName: String) {
-        val rt = runtime ?: return
         runCatching {
+            val rt = getOrCreateRuntime(context)
             rt.storageController.clearDataForSessionContext(profileName)
         }
     }
@@ -95,6 +116,15 @@ object GeckoBridge {
     ) : GeckoEngineController {
 
         private var app: WebAppItem = initialApp
+
+        @Volatile
+        private var latestResolvedCss: String = resolvedCssProvider()
+            .ifBlank {
+                if (initialApp.customCss.contains("@import", ignoreCase = true) ||
+                    initialApp.customCss.contains("url(", ignoreCase = true)
+                ) "" else initialApp.customCss.trim()
+            }
+
         private val geckoView = GeckoView(activity).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -103,11 +133,37 @@ object GeckoBridge {
         }
         private val session: GeckoSession
         private val popupDialogs = mutableListOf<Dialog>()
+        private val activePorts = CopyOnWriteArrayList<WebExtension.Port>()
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @Volatile
+        private var isDestroyed = false
+
+        @Volatile
+        private var delegateReady = false
+
+        @Volatile
+        private var pendingLoadUrl: String? = null
+
+        @Volatile
+        private var webrtcActive = false
+
+        @Volatile
+        private var webrtcHasMic = false
+
+        @Volatile
+        private var mediaPlaybackActive = false
 
         private var canGoBackFlag = false
         private var canGoForwardFlag = false
         private var currentUrlStr: String? = null
         private var currentTitleStr: String? = null
+
+        private val reassertActiveRunnable = Runnable {
+            if (!isDestroyed && (app.keepAwakeInBackground || webrtcActive || mediaPlaybackActive)) {
+                runCatching { session.setActive(true) }
+            }
+        }
 
         override val view: View
             get() = geckoView
@@ -119,7 +175,7 @@ object GeckoBridge {
             session.open(runtime)
             geckoView.setSession(session)
             applyRuntimePreferences(app)
-            registerExtensionDelegate()
+            registerExtensionDelegate(session, isPrimarySession = true)
         }
 
         private fun buildSessionSettings(item: WebAppItem): GeckoSessionSettings {
@@ -134,6 +190,7 @@ object GeckoBridge {
                     }
                 )
                 .allowJavascript(item.javaScriptEnabled)
+                .suspendMediaWhenInactive(false)
             if (item.customUserAgent.isNotBlank()) {
                 builder.userAgentOverride(item.customUserAgent)
             }
@@ -152,56 +209,139 @@ object GeckoBridge {
             runtime.settings.setFontSizeFactor(item.textZoom / 100f)
         }
 
-        private fun registerExtensionDelegate() {
-            val delegate = object : WebExtension.MessageDelegate {
+        private fun effectiveCss(): String {
+            val fromProvider = resolvedCssProvider().trim()
+            if (fromProvider.isNotEmpty()) return fromProvider
+            val fromCached = latestResolvedCss.trim()
+            if (fromCached.isNotEmpty()) return fromCached
+            val raw = app.customCss.trim()
+            if (raw.isNotEmpty() &&
+                !raw.contains("@import", ignoreCase = true) &&
+                !raw.contains("url(", ignoreCase = true)
+            ) {
+                return raw
+            }
+            return ""
+        }
+
+        private fun buildConfigPayload(type: String = "config"): JSONObject {
+            return JSONObject().apply {
+                put("type", type)
+                put("customCss", effectiveCss())
+                put("customJs", app.customJs)
+                put("keepVisible", app.keepAwakeInBackground || webrtcActive || mediaPlaybackActive)
+                put("pullToRefresh", app.pullToRefresh)
+            }
+        }
+
+        private fun syncCallOrMediaState() {
+            val anyActive = webrtcActive || mediaPlaybackActive
+            callbacks.onCallStateChanged(active = anyActive, hasMic = webrtcHasMic)
+        }
+
+        private fun handleIncomingMessage(message: Any): GeckoResult<Any>? {
+            val obj = message as? JSONObject ?: return null
+            return when (obj.optString("type")) {
+                "getConfig" -> GeckoResult.fromValue(buildConfigPayload())
+                "notify" -> {
+                    callbacks.onWebNotification(
+                        obj.optString("title"),
+                        obj.optString("body")
+                    )
+                    null
+                }
+                "scrollTop" -> {
+                    callbacks.onScrollAtTopChanged(obj.optBoolean("atTop", true))
+                    null
+                }
+                "callState" -> {
+                    webrtcActive = obj.optBoolean("active", false)
+                    webrtcHasMic = obj.optBoolean("hasMic", false)
+                    syncCallOrMediaState()
+                    null
+                }
+                else -> null
+            }
+        }
+
+        private fun createMessageDelegate(): WebExtension.MessageDelegate {
+            val portDelegate = object : WebExtension.PortDelegate {
+                override fun onPortMessage(message: Any, port: WebExtension.Port) {
+                    handleIncomingMessage(message)
+                }
+
+                override fun onDisconnect(port: WebExtension.Port) {
+                    activePorts.remove(port)
+                }
+            }
+
+            return object : WebExtension.MessageDelegate {
                 override fun onMessage(
                     nativeApp: String,
                     message: Any,
                     sender: WebExtension.MessageSender
                 ): GeckoResult<Any>? {
-                    val obj = message as? JSONObject ?: return null
-                    return when (obj.optString("type")) {
-                        "getConfig" -> {
-                            val cfg = JSONObject().apply {
-                                put("customCss", resolvedCssProvider().ifBlank { app.customCss.trim() })
-                                put("customJs", app.customJs)
-                                put("keepVisible", app.keepAwakeInBackground)
-                                put("pullToRefresh", app.pullToRefresh)
-                            }
-                            GeckoResult.fromValue(cfg)
-                        }
-                        "notify" -> {
-                            callbacks.onWebNotification(
-                                obj.optString("title"),
-                                obj.optString("body")
-                            )
-                            null
-                        }
-                        "scrollTop" -> {
-                            callbacks.onScrollAtTopChanged(obj.optBoolean("atTop", true))
-                            null
-                        }
-                        else -> null
+                    return handleIncomingMessage(message)
+                }
+
+                override fun onConnect(port: WebExtension.Port) {
+                    activePorts.add(port)
+                    port.setDelegate(portDelegate)
+                    runCatching { port.postMessage(buildConfigPayload()) }
+                }
+            }
+        }
+
+        private fun pushConfigToActivePorts() {
+            if (activePorts.isEmpty()) return
+            val payload = buildConfigPayload()
+            for (port in activePorts) {
+                runCatching { port.postMessage(payload) }
+                    .onFailure { activePorts.remove(port) }
+            }
+        }
+
+        private fun registerExtensionDelegate(
+            targetSession: GeckoSession,
+            isPrimarySession: Boolean
+        ) {
+            val delegate = createMessageDelegate()
+            val finishPrimaryReady = {
+                if (isPrimarySession) {
+                    delegateReady = true
+                    val queued = pendingLoadUrl
+                    pendingLoadUrl = null
+                    if (queued != null && !isDestroyed) {
+                        targetSession.loadUri(queued)
                     }
                 }
             }
 
             val existing = bridgeExtension
             if (existing != null) {
-                session.webExtensionController.setMessageDelegate(existing, delegate, "webrift")
-            } else {
-                runtime.webExtensionController
-                    .ensureBuiltIn("resource://android/assets/webrift_gecko_bridge/", "webrift-bridge@webrift.app")
-                    .accept(
-                        { ext ->
-                            bridgeExtension = ext
-                            if (ext != null) {
-                                session.webExtensionController.setMessageDelegate(ext, delegate, "webrift")
-                            }
-                        },
-                        { _ -> }
-                    )
+                targetSession.webExtensionController.setMessageDelegate(existing, delegate, NATIVE_APP_ID)
+                finishPrimaryReady()
+                return
             }
+
+            val installResult = extensionFuture ?: runtime.webExtensionController
+                .ensureBuiltIn(BRIDGE_EXT_URI, BRIDGE_EXT_ID)
+                .also { extensionFuture = it }
+
+            installResult.accept(
+                { ext ->
+                    if (ext != null) {
+                        bridgeExtension = ext
+                        if (!isDestroyed) {
+                            targetSession.webExtensionController.setMessageDelegate(ext, delegate, NATIVE_APP_ID)
+                        }
+                    }
+                    finishPrimaryReady()
+                },
+                { _ ->
+                    finishPrimaryReady()
+                }
+            )
         }
 
         private fun attachDelegates(targetSession: GeckoSession) {
@@ -213,6 +353,7 @@ object GeckoBridge {
 
                 override fun onPageStop(session: GeckoSession, success: Boolean) {
                     callbacks.onPageFinished(currentUrlStr ?: app.normalizedUrl())
+                    pushConfigToActivePorts()
                 }
 
                 override fun onProgressChange(session: GeckoSession, progress: Int) {
@@ -267,11 +408,26 @@ object GeckoBridge {
                     return GeckoResult.fromValue(AllowOrDeny.ALLOW)
                 }
 
+                override fun onSubframeLoadRequest(
+                    session: GeckoSession,
+                    request: GeckoSession.NavigationDelegate.LoadRequest
+                ): GeckoResult<AllowOrDeny> {
+                    val uri = runCatching { Uri.parse(request.uri) }.getOrNull()
+                        ?: return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+                    if (prefs.globalAdBlock && app.adBlockEnabled &&
+                        AdBlockFilter.shouldBlock(uri, prefs.customBlockedHosts)
+                    ) {
+                        return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
+                    return GeckoResult.fromValue(AllowOrDeny.ALLOW)
+                }
+
                 override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
                     if (!app.allowPopups) return null
                     val popupSession = GeckoSession(buildSessionSettings(app))
                     val popupView = GeckoView(activity)
                     attachDelegates(popupSession)
+                    registerExtensionDelegate(popupSession, isPrimarySession = false)
                     popupView.setSession(popupSession)
 
                     val dialog = Dialog(activity, android.R.style.Theme_DeviceDefault_Light_NoActionBar)
@@ -313,6 +469,26 @@ object GeckoBridge {
                         .firstOrNull { it.key.equals("content-type", ignoreCase = true) }
                         ?.value.orEmpty()
                     callbacks.onExternalDownload(response.uri, mime, disp)
+                }
+            }
+
+            targetSession.mediaSessionDelegate = object : MediaSession.Delegate {
+                @UiThread
+                override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
+                    mediaPlaybackActive = true
+                    syncCallOrMediaState()
+                }
+
+                @UiThread
+                override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
+                    mediaPlaybackActive = false
+                    syncCallOrMediaState()
+                }
+
+                @UiThread
+                override fun onDeactivated(session: GeckoSession, mediaSession: MediaSession) {
+                    mediaPlaybackActive = false
+                    syncCallOrMediaState()
                 }
             }
 
@@ -368,7 +544,9 @@ object GeckoBridge {
                     }
                     val hasMic = !audio.isNullOrEmpty()
                     if (hasMic) {
-                        callbacks.onCallStateChanged(active = true, hasMic = true)
+                        webrtcActive = true
+                        webrtcHasMic = true
+                        syncCallOrMediaState()
                     }
                     callback.grant(video?.firstOrNull(), audio?.firstOrNull())
                 }
@@ -489,7 +667,11 @@ object GeckoBridge {
         }
 
         override fun loadUrl(url: String) {
-            session.loadUri(url)
+            if (delegateReady) {
+                session.loadUri(url)
+            } else {
+                pendingLoadUrl = url
+            }
         }
 
         override fun reload() {
@@ -514,10 +696,26 @@ object GeckoBridge {
 
         override fun setActive(active: Boolean) {
             session.setActive(active)
+            mainHandler.removeCallbacks(reassertActiveRunnable)
+            if (active && !isDestroyed) {
+                // Re-assert after GeckoView's surfaceDestroyed() marks session inactive on backgrounding.
+                mainHandler.post(reassertActiveRunnable)
+                mainHandler.postDelayed(reassertActiveRunnable, 120L)
+            }
         }
 
         override fun applySettings(app: WebAppItem, resolvedCss: String) {
             this.app = app
+            if (app.customCss.isBlank()) {
+                this.latestResolvedCss = ""
+            } else if (resolvedCss.isNotBlank()) {
+                this.latestResolvedCss = resolvedCss
+            } else if (!app.customCss.contains("@import", ignoreCase = true) &&
+                !app.customCss.contains("url(", ignoreCase = true)
+            ) {
+                this.latestResolvedCss = app.customCss.trim()
+            }
+
             session.settings.useTrackingProtection = prefs.globalAdBlock && app.adBlockEnabled
             session.settings.userAgentMode = if (app.desktopMode) {
                 GeckoSessionSettings.USER_AGENT_MODE_DESKTOP
@@ -527,9 +725,13 @@ object GeckoBridge {
             session.settings.userAgentOverride = app.customUserAgent.ifBlank { null }
             session.settings.allowJavascript = app.javaScriptEnabled
             applyRuntimePreferences(app)
+            pushConfigToActivePorts()
         }
 
         override fun destroy() {
+            isDestroyed = true
+            mainHandler.removeCallbacks(reassertActiveRunnable)
+            activePorts.clear()
             popupDialogs.toList().forEach { runCatching { it.dismiss() } }
             popupDialogs.clear()
             geckoView.releaseSession()

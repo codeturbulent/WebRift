@@ -428,7 +428,7 @@ class WebAppActivity : AppCompatActivity() {
 
                 override fun onCallStateChanged(active: Boolean, hasMic: Boolean) {
                     webMediaOrCallActive = active
-                    if (hasMic) micPermissionGrantedInSession = true
+                    micPermissionGrantedInSession = active && hasMic
                     runOnUiThread { syncKeepAliveState(promptNotifications = false) }
                 }
 
@@ -507,14 +507,19 @@ class WebAppActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        if (!shouldStayAwake()) {
-            if (useGecko) {
-                geckoController?.setActive(false)
-            } else if (::webView.isInitialized) {
-                webView.onPause()
-            }
+        if (useGecko) {
+            geckoController?.setActive(shouldStayAwake())
+        } else if (!shouldStayAwake() && ::webView.isInitialized) {
+            webView.onPause()
         }
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (useGecko && shouldStayAwake()) {
+            geckoController?.setActive(true)
+        }
     }
 
     override fun onDestroy() {
@@ -1557,6 +1562,7 @@ class WebAppActivity : AppCompatActivity() {
                         app = app.copy(desktopMode = !app.desktopMode)
                         repository.save(app)
                         if (useGecko) {
+                            binding.swipeRefresh.isEnabled = app.pullToRefresh
                             geckoController?.applySettings(app, resolvedCustomCss)
                         } else {
                             configureWebViewSettings()
@@ -1576,6 +1582,7 @@ class WebAppActivity : AppCompatActivity() {
                         repository.save(app)
                         syncKeepAliveState(promptNotifications = app.keepAwakeInBackground)
                         if (useGecko) {
+                            binding.swipeRefresh.isEnabled = app.pullToRefresh
                             geckoController?.applySettings(app, resolvedCustomCss)
                         } else {
                             updateRendererPriority()
@@ -1635,6 +1642,7 @@ class WebAppActivity : AppCompatActivity() {
                             prepareCustomCss(forceRefresh = true)
                         }
                         if (useGecko) {
+                            binding.swipeRefresh.isEnabled = app.pullToRefresh
                             geckoController?.applySettings(app, resolvedCustomCss)
                         } else {
                             configureWebViewSettings()
