@@ -111,5 +111,5 @@ dependencies {
     implementation("androidx.webkit:webkit:1.18.0")
     implementation("androidx.biometric:biometric:1.4.0")
     implementation("com.google.android.material:material:1.14.0")
-    add("geckoImplementation", "org.mozilla.geckoview:geckoview-arm64-v8a:161.0.20261130185826")
+    add("geckoImplementation", "org.mozilla.geckoview:geckoview-arm64-v8a:152.0.20260713164047")
 }
